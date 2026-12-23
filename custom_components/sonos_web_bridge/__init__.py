@@ -121,6 +121,7 @@ class SonosWebBridgeRuntime:
 
     async def async_stop(self) -> None:
         """Stop periodic refresh."""
+        await self.client.stop_library()
         if self._unsub_refresh:
             self._unsub_refresh()
             self._unsub_refresh = None
@@ -163,13 +164,13 @@ class SonosWebBridgeRuntime:
             await self.async_refresh(force=True)
             return await self.client.search(query, count)
 
-    async def async_library_search(self, query: str, count: int) -> dict[str, Any]:
-        """Search the user's Apple Music library through Sonos."""
-        try:
-            return await self.client.library_search(query, count)
-        except Exception:
-            await self.async_refresh(force=True)
-            return await self.client.library_search(query, count)
+    async def async_prepare_library(self) -> None:
+        """Let the catalog and the personal index load concurrently."""
+        await self.client.prepare_library()
+
+    async def async_library_search(self, query: str, count: int, *, wait: bool = True) -> dict[str, Any]:
+        """Read the scoped index without triggering session refresh on a cache miss."""
+        return await self.client.library_search(query, count, wait=wait)
 
     async def async_library_tracks(self, offset: int, count: int) -> dict[str, Any]:
         """Browse library tracks through Sonos."""

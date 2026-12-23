@@ -14,6 +14,7 @@ PACKAGE = "custom_components.sonos_web_bridge"
 
 def _install_dependency_stubs() -> None:
     aiohttp = types.ModuleType("aiohttp")
+    aiohttp.ClientError = OSError
     aiohttp.ClientResponse = object
     aiohttp.ClientSession = object
     yarl = types.ModuleType("yarl")

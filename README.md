@@ -17,7 +17,7 @@ Supported today:
 - Home Assistant media source named `Sonos Web Bridge`.
 - Apple Music root view with `Personal Mediathek`, `Apple Music Library`, and Sonos browse entry points such as Browse Our Picks, Featured Playlists, Daily Top 100, radio, and genre stations.
 - Personal library browsing for titles, albums, artists, and playlists where Sonos exposes those containers.
-- Search through Sonos catalog search plus a bounded personal-library fallback.
+- Parallel catalog search and incremental, account-scoped personal-library lookup.
 - Playback of Sonos Apple Music track IDs on Home Assistant Sonos media players.
 
 Not supported today:
@@ -105,6 +105,30 @@ The integration also exposes authenticated Home Assistant HTTP endpoints for cus
 - `GET /api/sonos_web_bridge/search?q=Song&count=20`
 - `GET /api/sonos_web_bridge/library/tracks?offset=0&count=100`
 - `GET /api/sonos_web_bridge/library/resources?object_id=libraryfolder%3Af.3&offset=0&count=100`
+
+## Search behavior since v0.2.21
+
+The Home Assistant media browser searches the Sonos Apple Music catalog while a shared task
+reads personal library pages. The first response includes the catalog and any matching
+items already indexed. An empty catalog result waits for the current batch so a personal
+match can still be found. The standard HA browser displays a single response per search.
+Re-running a query can reveal later additions.
+
+Clients supporting incremental display can use the existing authenticated HA WebSocket.
+Send `media_source/search_media` for `media-source://sonos_web_bridge/apple_music`.
+Display the result immediately. For the same query, send one more
+`media_source/search_media` request for `media-source://sonos_web_bridge/apple_music/library_search`.
+This second call waits for the current batch and returns personal matches only. Append unseen
+media IDs in order, preserving the original media type and selection. Discard replies for
+superseded searches. The follow-up starts no additional scan or catalog request.
+
+A search can trigger up to four pages of 100 items within an eight-second budget. The
+worker rotates between albums, tracks, playlists and artists and resumes from the previous
+offsets. Concurrent searches share it. New batches start at most once every 30 seconds,
+only on demand. The in-memory index holds at most 40,000 entries, expires after one hour
+and resets on account change, reauthentication or unload. Results from a large library
+can be incomplete and changes can take time to appear. Catalog search stays live.
+The existing REST catalog endpoint and playback services are unchanged.
 
 ## Development
 

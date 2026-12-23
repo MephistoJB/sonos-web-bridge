@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -10,7 +11,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, unquote, urljoin
 
-from aiohttp import ClientResponse, ClientSession
+from aiohttp import ClientError, ClientResponse, ClientSession
 from yarl import URL
 
 from .const import PLAY_SONOS_BASE, PLAY_SONOS_WEB_APP
@@ -18,6 +19,15 @@ from .const import PLAY_SONOS_BASE, PLAY_SONOS_WEB_APP
 _LOGGER = logging.getLogger(__name__)
 
 APPLE_MUSIC_LEGACY_SID = "204"
+
+# Sonos returns at most 100 resources per page. Bound both network work
+# per burst and memory per account, even for unusually large libraries.
+_LIBRARY_FOLDERS = ("libraryfolder:f.2", "libraryfolder:f.3", "libraryfolder:f.4", "libraryfolder:f.1")
+_LIBRARY_LIMIT = 40_000
+_LIBRARY_TTL = 3600
+_LIBRARY_PAUSE = 30
+_LIBRARY_PAGES = 4
+_LIBRARY_SECONDS = 8
 
 
 @dataclass
@@ -84,9 +94,15 @@ class SonosWebClient:
     def __init__(self, session: ClientSession, state: SonosWebState | None = None) -> None:
         self._session = session
         self.state = state or SonosWebState()
+        self._index: list[tuple[str, dict[str, Any]]] = []
+        self._folders: list[tuple[str, int]] = []
+        self._owner: tuple[str, str, str] | None = None
+        self._expires = self._resume = 0.0
+        self._worker: asyncio.Task[None] | None = None
 
     async def login(self, email: str, password: str) -> SonosWebState:
         """Perform the browserless Sonos Web login."""
+        await self.stop_library()
         self.state = SonosWebState()
         csrf = await self._nextauth_csrf()
         signin = await self._fetch(
@@ -156,32 +172,87 @@ class SonosWebClient:
             f"/api/content/v1/households/{self.state.household_id}/services/{self.state.service_id}/accounts/{self.state.account_id}/search?query={quote(query)}&count={count}"
         )
 
-    async def library_search(self, query: str, count: int = 20) -> dict[str, Any]:
-        """Search the user's Sonos Apple Music library folders."""
-        await self._ensure_discovered()
-        query_tokens = [token for token in query.casefold().split() if token]
-        matches: list[dict[str, Any]] = []
-        deadline = time.monotonic() + 8
-        for object_id in ("libraryfolder:f.2", "libraryfolder:f.3", "libraryfolder:f.4", "libraryfolder:f.1"):
-            offset = 0
-            while len(matches) < count and time.monotonic() < deadline:
-                payload = await self.library_resources(object_id, offset, 500)
-                items = payload.get("items", [])
-                if not isinstance(items, list) or not items:
-                    break
-                for item in items:
-                    if _matches_query(item, query_tokens):
-                        matches.append(item)
-                        if len(matches) >= count:
-                            break
-                total = int(payload.get("total") or len(items))
-                offset += len(items)
-                if offset >= total:
-                    break
-            if matches:
-                break
-            if len(matches) >= count:
-                break
+    def _identity(self) -> tuple[str, str, str]:
+        return self.state.household_id, self.state.service_id, self.state.account_id
+
+    async def stop_library(self) -> None:
+        """Drop all personal data on unload, account change or reauthentication."""
+        task, self._worker = self._worker, None
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._index.clear()
+        self._folders.clear()
+        self._owner = None
+        self._expires = self._resume = 0.0
+
+    async def prepare_library(self) -> None:
+        """Start one shared fill. Never wait for a remote page on the catalog path."""
+        owner = self._identity()
+        if not all(owner):
+            return  # Catalog discovery will populate the account for the next request.
+        now = time.monotonic()
+        if self._owner != owner or now >= self._expires:
+            await self.stop_library()
+            self._owner = owner
+            self._expires = now + _LIBRARY_TTL
+            self._folders = [(folder, 0) for folder in _LIBRARY_FOLDERS]
+        if not self._folders or len(self._index) >= _LIBRARY_LIMIT or now < self._resume:
+            return
+        if not self._worker or self._worker.done():
+            self._resume = now + _LIBRARY_PAUSE
+            self._worker = asyncio.create_task(self._fill_library(), name="Sonos Web Bridge library")
+
+    async def _fill_library(self) -> None:
+        """Round-robin folders, advancing only after a successful page."""
+        try:
+            async with asyncio.timeout(_LIBRARY_SECONDS):
+                for _ in range(_LIBRARY_PAGES):
+                    if not self._folders or len(self._index) >= _LIBRARY_LIMIT:
+                        break
+                    folder, offset = self._folders[0]
+                    payload = await self.library_resources(folder, offset, 100)
+                    if self._identity() != self._owner:
+                        return
+                    items = payload.get("items")
+                    if not isinstance(items, list):
+                        raise TypeError("Invalid library page")
+                    end = offset + len(items)
+                    total = int(payload.get("total") or end)
+                    page = [
+                        _index_entry(item)
+                        for item in items[: _LIBRARY_LIMIT - len(self._index)]
+                        if isinstance(item, dict)
+                    ]
+                    self._index.extend(page)
+                    self._folders.pop(0)
+                    if items and end < total:
+                        self._folders.append((folder, end))
+        except TimeoutError:
+            _LOGGER.debug("Library search budget reached")
+        except (ClientError, OSError, RuntimeError, ValueError, TypeError, AttributeError) as err:
+            # An optional library failure must never trigger a login or lose catalog results.
+            _LOGGER.warning("Library search paused (%s)", type(err).__name__)
+
+    async def library_search(self, query: str, count: int, *, wait: bool = True) -> dict[str, Any]:
+        """Match compact in-memory metadata. Only follow-up requests wait for the worker."""
+        task = self._worker
+        if wait and task and not task.done():
+            # A cancelled caller must not cancel work shared by other searches.
+            # An unload can cancel the worker itself while we are waiting.
+            await asyncio.wait({task})
+        tokens = query.casefold().split()
+        matches = []
+        if tokens and self._owner == self._identity() and time.monotonic() < self._expires:
+            for n, (text, item) in enumerate(self._index):
+                if all(token in text for token in tokens):
+                    matches.append(item)
+                    if len(matches) >= count:
+                        break
+                if n and n % 512 == 0:
+                    await asyncio.sleep(0)
+                    if self._identity() != self._owner or self._worker is not task:
+                        return {"items": [], "total": 0}
         return {"items": matches, "total": len(matches)}
 
     async def library_tracks(self, offset: int = 0, count: int = 100) -> dict[str, Any]:
@@ -377,9 +448,8 @@ def _normalized_object_id(object_id: str) -> str:
     return object_id.replace("%3A", ":").replace("%3a", ":")
 
 
-def _matches_query(item: dict[str, Any], query_tokens: list[str]) -> bool:
-    if not query_tokens:
-        return False
+def _index_entry(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Retain just the fields used for search, presentation and playback."""
     searchable = [
         str(item.get("title") or ""),
         str(item.get("name") or ""),
@@ -390,7 +460,21 @@ def _matches_query(item: dict[str, Any], query_tokens: list[str]) -> bool:
     if isinstance(artists, list):
         searchable.extend(str(artist.get("name") or "") for artist in artists if isinstance(artist, dict))
     haystack = " ".join(searchable).casefold()
-    return all(token in haystack for token in query_tokens)
+    compact = {key: item[key] for key in ("title", "name", "subtitle", "type", "objectId", "id") if key in item}
+    resource = item.get("resource")
+    if isinstance(resource, dict):
+        compact["resource"] = {key: resource[key] for key in ("id", "type") if key in resource}
+    if not compact.get("subtitle"):
+        if isinstance(artists, list) and artists:
+            compact["subtitle"] = ", ".join(str(a["name"]) for a in artists if isinstance(a, dict) and a.get("name"))
+        elif isinstance(item.get("summary"), dict):
+            compact["subtitle"] = item["summary"].get("content") or ""
+    images = item.get("images")
+    if isinstance(images, list) and images and isinstance(images[0], dict):
+        images = {"tile1x1": images[0].get("url")}
+    if isinstance(images, dict) and images.get("tile1x1"):
+        compact["images"] = {"tile1x1": images["tile1x1"]}
+    return haystack, compact
 
 
 def _playback_uri(media_content_id: str, account_id: str) -> str:

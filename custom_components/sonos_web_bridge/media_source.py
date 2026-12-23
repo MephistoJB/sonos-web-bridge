@@ -21,6 +21,7 @@ from .const import DOMAIN
 
 APPLE_MUSIC = "apple_music"
 LIBRARY = "apple_music/library"
+LIBRARY_SEARCH = "apple_music/library_search"
 RESOURCE = "apple_music/library/resource"
 SEARCH = "search"
 PAGE_SIZE = 48
@@ -87,10 +88,21 @@ class SonosWebBridgeMediaSource(MediaSource):
 
     async def async_search_media(self, item: MediaSourceItem, query: SearchMediaQuery) -> SearchMedia:
         """Search Apple Music content through Sonos."""
+        return SearchMedia(result=await self._search_items(query.search_query, item.identifier == LIBRARY_SEARCH))
+
+    async def _search_items(self, query: str, library_only: bool = False) -> list[BrowseMedia]:
         runtime = async_get_runtime(self.hass)
-        catalog = await runtime.async_search(query.search_query, PAGE_SIZE)
-        library = await runtime.async_library_search(query.search_query, PAGE_SIZE)
-        return SearchMedia(result=_combined_search_result_items(catalog, library))
+        if library_only:
+            # One optional follow-up per search. No new scan or catalog request.
+            library = await runtime.async_library_search(query, PAGE_SIZE)
+            return _merge_results([], library)
+        await runtime.async_prepare_library()
+        catalog = await runtime.async_search(query, PAGE_SIZE)
+        # Native HA search accepts one result. Include currently indexed matches
+        # immediately, waiting only if the catalog itself produced no hits.
+        hits = _search_result_items(catalog)
+        library = await runtime.async_library_search(query, PAGE_SIZE, wait=not hits)
+        return _merge_results(hits, library)
 
     async def async_resolve_media(self, item: MediaSourceItem) -> PlayMedia:
         """Resolve media for playback."""
@@ -221,9 +233,7 @@ class SonosWebBridgeMediaSource(MediaSource):
 
     async def _search_folder(self, identifier: str) -> BrowseMediaSource:
         query = unquote(identifier.removeprefix(f"{SEARCH}/"))
-        runtime = async_get_runtime(self.hass)
-        payload = await runtime.async_search(query, PAGE_SIZE)
-        library = await runtime.async_library_search(query, PAGE_SIZE)
+        items = await self._search_items(query)
         return BrowseMediaSource(
             domain=DOMAIN,
             identifier=identifier,
@@ -233,7 +243,7 @@ class SonosWebBridgeMediaSource(MediaSource):
             can_play=False,
             can_expand=True,
             children_media_class=None,
-            children=_combined_search_result_items(payload, library),
+            children=items,
         )
 
 
@@ -291,8 +301,8 @@ def _resource_item(item: dict[str, Any]) -> BrowseMediaSource:
     )
 
 
-def _combined_search_result_items(catalog: dict[str, Any], library: dict[str, Any]) -> list[BrowseMedia]:
-    items = _search_result_items(catalog) + [_resource_item(item) for item in library.get("items", [])]
+def _merge_results(hits: list[BrowseMedia], library: dict[str, Any]) -> list[BrowseMedia]:
+    items = hits + [_resource_item(item) for item in library.get("items", [])]
     seen: set[str] = set()
     unique = []
     for item in items:
