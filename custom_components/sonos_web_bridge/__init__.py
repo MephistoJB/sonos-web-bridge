@@ -9,13 +9,15 @@ from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
-from aiohttp import web
-
+from aiohttp import DummyCookieJar, web
+from homeassistant.components.http import HomeAssistantView
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
-from homeassistant.components.http import HomeAssistantView
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import (
+    async_create_clientsession,
+    async_get_clientsession,
+)
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 
@@ -36,7 +38,7 @@ from .const import (
     STORAGE_VERSION,
 )
 from .psono import PsonoClient
-from .sonos_web import SonosWebClient, SonosWebState
+from .sonos_web import SonosAuthenticationError, SonosWebClient, SonosWebState
 
 _LOGGER = logging.getLogger(__name__)
 _STATIC_DIR = Path(__file__).parent / "static"
@@ -108,8 +110,11 @@ class SonosWebBridgeRuntime:
         self.hass = hass
         self.entry = entry
         self.store = store
-        self.client = SonosWebClient(async_get_clientsession(hass), state)
+        # Only SonosWebState may supply cookies, including during reauthentication.
+        self._session = async_create_clientsession(hass, cookie_jar=DummyCookieJar())
+        self.client = SonosWebClient(self._session, state)
         self._refresh_lock = asyncio.Lock()
+        self._last_refresh: dict[str, Any] = {}
         self._unsub_refresh = None
 
     async def async_start(self) -> None:
@@ -128,41 +133,75 @@ class SonosWebBridgeRuntime:
 
     async def async_login(self, email: str | None = None, password: str | None = None) -> dict[str, Any]:
         """Login and store the resulting session."""
-        email, password = await self._credentials(email, password)
         async with self._refresh_lock:
-            state = await self.client.login(email, password)
-            await self.store.async_save(state.as_dict())
-            return self.client.status()
+            try:
+                return await self._replace_session(email, password)
+            except Exception as err:  # noqa: BLE001 - prevent disclosure of sign-in URLs or tokens
+                raise RuntimeError(f"Sonos Web login failed ({type(err).__name__})") from None
+
+    async def _replace_session(self, email: str | None = None, password: str | None = None) -> dict[str, Any]:
+        """Build a session in isolation while the previous client remains usable."""
+        email, password = await self._credentials(email, password)
+        candidate = SonosWebClient(self._session)
+        state = await candidate.login(email, password)
+        status = candidate.status()
+        if not status["authenticated"]:
+            raise RuntimeError("Sonos login returned an incomplete session")
+        await self.store.async_save(state.as_dict())
+        previous, self.client = self.client, candidate
+        await previous.stop_library()
+        return status
 
     async def async_refresh(self, force: bool = False) -> dict[str, Any]:
-        """Refresh the session if needed."""
-        config = self._config
-        threshold_hours = int(config.get(CONF_REFRESH_THRESHOLD_HOURS, DEFAULT_REFRESH_THRESHOLD_HOURS))
-        if not force and not self.client.needs_refresh(threshold_hours * 3600):
-            return self.client.status()
-        try:
-            return await self.async_login()
-        except Exception as err:
-            _LOGGER.warning("Sonos Web session refresh failed: %s", err)
-            return self.client.status() | {"refresh_error": str(err)}
+        """Share one attempt across concurrent refreshes, including failures."""
+        client, previous = self.client, self._last_refresh
+        async with self._refresh_lock:
+            if client is not self.client:
+                return self.client.status()
+            if previous is not self._last_refresh:
+                return self._last_refresh.copy()
+            config = self._config
+            threshold_hours = int(config.get(CONF_REFRESH_THRESHOLD_HOURS, DEFAULT_REFRESH_THRESHOLD_HOURS))
+            if not force and not client.needs_refresh(threshold_hours * 3600):
+                return client.status()
+            try:
+                self._last_refresh = await self._replace_session()
+            except Exception as err:  # noqa: BLE001 - preserve the session even on unexpected refresh errors
+                _LOGGER.warning("Sonos Web session refresh failed (%s)", type(err).__name__)
+                self._last_refresh = client.status() | {"refresh_error": type(err).__name__}
+            return self._last_refresh.copy()
+
+    async def _retry_client(self, failed: SonosWebClient) -> SonosWebClient:
+        """A late response from a retired client must not trigger another login."""
+        if failed is self.client:
+            await self.async_refresh(force=True)
+            if failed is self.client:
+                raise SonosAuthenticationError("Sonos session refresh failed") from None
+        return self.client
 
     async def async_discover(self) -> dict[str, Any]:
         """Discover Sonos Web state, refreshing once if necessary."""
+        client = self.client
         try:
-            result = await self.client.discover()
-        except Exception:
-            await self.async_refresh(force=True)
-            result = await self.client.discover()
-        await self.store.async_save(self.client.state.as_dict())
+            result = await client.discover()
+        except SonosAuthenticationError:
+            # Successful login has already discovered and persisted this account.
+            client = await self._retry_client(client)
+            return client.status()
+        async with self._refresh_lock:
+            if client is not self.client:
+                return self.client.status()
+            await self.store.async_save(client.state.as_dict())
         return result
 
     async def async_search(self, query: str, count: int) -> dict[str, Any]:
         """Search Apple Music through Sonos."""
+        client = self.client
         try:
-            return await self.client.search(query, count)
-        except Exception:
-            await self.async_refresh(force=True)
-            return await self.client.search(query, count)
+            return await client.search(query, count)
+        except SonosAuthenticationError:
+            client = await self._retry_client(client)
+            return await client.search(query, count)
 
     async def async_prepare_library(self) -> None:
         """Let the catalog and the personal index load concurrently."""
@@ -178,19 +217,21 @@ class SonosWebBridgeRuntime:
 
     async def async_library_resources(self, object_id: str, offset: int, count: int) -> dict[str, Any]:
         """Browse library resources through Sonos."""
+        client = self.client
         try:
-            return await self.client.library_resources(object_id, offset, count)
-        except Exception:
-            await self.async_refresh(force=True)
-            return await self.client.library_resources(object_id, offset, count)
+            return await client.library_resources(object_id, offset, count)
+        except SonosAuthenticationError:
+            client = await self._retry_client(client)
+            return await client.library_resources(object_id, offset, count)
 
     async def async_resolve_playback_uri(self, media_content_id: str) -> str:
         """Resolve a Sonos content id to a Sonos playback URI."""
+        client = self.client
         try:
-            return await self.client.playback_uri(media_content_id)
-        except Exception:
-            await self.async_refresh(force=True)
-            return await self.client.playback_uri(media_content_id)
+            return await client.playback_uri(media_content_id)
+        except SonosAuthenticationError:
+            client = await self._retry_client(client)
+            return await client.playback_uri(media_content_id)
 
     async def async_play_media(self, entity_id: str, media_content_id: str) -> dict[str, Any]:
         """Play a Sonos content id on a Home Assistant Sonos media player."""

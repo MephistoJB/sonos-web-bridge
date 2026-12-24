@@ -62,7 +62,9 @@ The options flow also contains Psono fields for private local test setups. They 
 
 At startup, and then every refresh interval, the integration checks whether the stored Sonos Web session is missing or close to expiry. If the session needs renewal, it logs in through Sonos again and stores the updated cookies in Home Assistant storage.
 
-Every Sonos API call also has a reactive fallback: on an authorization failure, the integration forces one refresh and retries the original request once.
+The bridge keeps its own cookies, isolated from the shared Home Assistant cookie jar. A replacement session only becomes active after Sonos has returned a valid session cookie, household and Apple Music registration and the integration has saved them. A failed renewal leaves the previous session and search index intact.
+
+An expired or missing cookie, HTTP 401/403 or a redirect to sign-in triggers one shared login for concurrent requests. For temporary gateway errors (500, 502, 503 or 504), the bridge retries only the affected GET up to three times, with short pauses, unless the server supplies Retry-After. It does not repeat credential submissions or playback commands on server errors. Persistent outages can still interrupt browsing and search.
 
 ## Media Browser
 
